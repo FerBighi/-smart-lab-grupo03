@@ -8,7 +8,7 @@
 const char* ssid = "SENAI-DEV2";
 const char* password = "desenvolvimento";
 // Substitua pelo endereço ngrok ou IP da rede local onde o Node.js está rodando
-const char* SERVER_URL = "http://192.168.0.103:3000/api/telemetria";
+const char* SERVER_URL = "http://192.168.0.101:3000/api/telemetria";
 
 // --- DEFINIÇÃO DE PINOS ---
 #define PIN_BOTOEIRA   14
@@ -33,14 +33,22 @@ unsigned long tempoPortaAbriu = 0;
 const unsigned long LIMITE_PORTA_ABERTA = 15000; // 15 segundos de tolerância antes de alarme
 
 bool alarmeAtivo = false;
+bool alarmeAtivoAnterior = false;
+bool modoArmadoAnterior = true;
 String motivoAlarme = "Nenhum";
 
+bool wifiConectadoAnterior = false;
+int estadoServidorAnterior = -1; // -1 = inicial, 0 = falha, 1 = conectado
+float ultimaTempLog = -999.0;
+float ultimaUmidLog = -999.0;
+
 unsigned long ultimoEnvioTelemetria = 0;
+unsigned long ultimaTentativaWifi = 0;
 
 // --- PROTÓTIPOS DAS FUNÇÕES ---
 void acionarFechadura(String origem);
-void registrarLogNodeJS(String tipo, String descricao);
-void sincronizarComServidor();
+void trancarEArmar(String origem);
+void enviarTelemetria(String eventoLog);
 
 void setup() {
   Serial.begin(115200);
@@ -57,17 +65,26 @@ void setup() {
 
   dht.begin();
 
+  WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
-  Serial.print("Conectando ao Wi-Fi");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
+  unsigned long inicioConexao = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - inicioConexao < 10000)) {
+    delay(250);
   }
-  Serial.println("\nWi-Fi Conectado! IP: " + WiFi.localIP().toString());
+
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiConectadoAnterior = true;
+    Serial.println("[REDE] Conectado ao Wi-Fi | IP: " + WiFi.localIP().toString());
+  } else {
+    wifiConectadoAnterior = false;
+    Serial.println("[REDE] Falha ao conectar ao Wi-Fi.");
+  }
 }
 
 void acionarFechadura(String origem) {
-  Serial.println("[ACESSO] Fechadura destravada via: " + origem);
+  if (!fechaduraDestravada) {
+    Serial.println("[COMPONENTE] Rele/Fechadura: DESTRAVADA (" + origem + ")");
+  }
   fechaduraDestravada = true;
   tempoDestravamento = millis();
   digitalWrite(PIN_RELE, HIGH);
@@ -75,11 +92,42 @@ void acionarFechadura(String origem) {
   alarmeAtivo = false;
   motivoAlarme = "Nenhum";
 
-  registrarLogNodeJS("ABERTURA_AUTORIZADA", "Porta destravada via " + origem);
+  enviarTelemetria("ABERTURA_AUTORIZADA: " + origem);
+}
+
+void trancarEArmar(String origem) {
+  bool estavaDestravada = fechaduraDestravada;
+  fechaduraDestravada = false;
+  alarmeAtivo = false;
+  motivoAlarme = "Nenhum";
+  modoArmado = true;
+  digitalWrite(PIN_RELE, LOW);
+  digitalWrite(PIN_LED_ALARM, LOW);
+  noTone(PIN_BUZZER);
+  if (estavaDestravada) {
+    Serial.println("[COMPONENTE] Rele/Fechadura: TRANCADA (" + origem + ")");
+  }
 }
 
 void loop() {
   unsigned long agora = millis();
+  bool wifiConectado = (WiFi.status() == WL_CONNECTED);
+
+  // 0. RECONEXÃO AUTOMÁTICA DE WI-FI SEM TRAVAR A BORDA
+  if (wifiConectado != wifiConectadoAnterior) {
+    wifiConectadoAnterior = wifiConectado;
+    if (wifiConectado) {
+      Serial.println("[REDE] Wi-Fi reconectado | IP: " + WiFi.localIP().toString());
+    } else {
+      Serial.println("[REDE] Wi-Fi desconectado.");
+      estadoServidorAnterior = -1;
+    }
+  }
+  if (!wifiConectado && (agora - ultimaTentativaWifi >= 5000)) {
+    ultimaTentativaWifi = agora;
+    WiFi.disconnect();
+    WiFi.reconnect();
+  }
 
   // 1. LEITURA DA BOTOEIRA INTERNA DE SAÍDA
   if (digitalRead(PIN_BOTOEIRA) == LOW) {
@@ -93,7 +141,8 @@ void loop() {
   if (fechaduraDestravada && (agora - tempoDestravamento >= DURACAO_RELE)) {
     fechaduraDestravada = false;
     digitalWrite(PIN_RELE, LOW);
-    Serial.println("[ACESSO] Fechadura trancada novamente (5s expirados).");
+    Serial.println("[COMPONENTE] Rele/Fechadura: TRANCADA (5s expirados)");
+    enviarTelemetria("PORTA_TRANCADA_AUTO");
   }
 
   // 3. LEITURA DO SENSOR DE PORTA (HIGH = Aberta, LOW = Fechada)
@@ -102,19 +151,18 @@ void loop() {
   // Transição: Fechada -> Aberta
   if (portaAberta && !portaAbertaAnterior) {
     tempoPortaAbriu = agora;
-    Serial.println("[SENSOR] Porta foi ABERTA.");
+    Serial.println("[COMPONENTE] Sensor Porta: ABERTA");
 
     if (modoArmado && !fechaduraDestravada) {
       alarmeAtivo = true;
       motivoAlarme = "INTRUSAO DETECTADA (Porta aberta em modo Armado!)";
-      Serial.println("[ALERTA] " + motivoAlarme);
-      registrarLogNodeJS("INTRUSAO", motivoAlarme);
+      enviarTelemetria("INTRUSAO");
     }
   }
 
   // Transição: Aberta -> Fechada
   if (!portaAberta && portaAbertaAnterior) {
-    Serial.println("[SENSOR] Porta foi FECHADA.");
+    Serial.println("[COMPONENTE] Sensor Porta: FECHADA");
     if (motivoAlarme.startsWith("PORTA ESQUECIDA")) {
       alarmeAtivo = false;
       motivoAlarme = "Nenhum";
@@ -126,11 +174,19 @@ void loop() {
   if (portaAberta && (agora - tempoPortaAbriu >= LIMITE_PORTA_ABERTA) && !alarmeAtivo) {
     alarmeAtivo = true;
     motivoAlarme = "PORTA ESQUECIDA ABERTA (> 15s)";
-    Serial.println("[ALERTA] " + motivoAlarme);
-    registrarLogNodeJS("PORTA_ABERTA_TEMPO", motivoAlarme);
+    enviarTelemetria("PORTA_ABERTA_TEMPO");
   }
 
   // 4. ATUAÇÃO DO ALARME SONORO E VISUAL
+  if (alarmeAtivo != alarmeAtivoAnterior) {
+    alarmeAtivoAnterior = alarmeAtivo;
+    if (alarmeAtivo) {
+      Serial.println("[COMPONENTE] LED/Buzzer Alarme: ATIVO (" + motivoAlarme + ")");
+    } else {
+      Serial.println("[COMPONENTE] LED/Buzzer Alarme: DESATIVADO");
+    }
+  }
+
   if (alarmeAtivo) {
     bool pulso = (agora / 300) % 2 == 0;
     digitalWrite(PIN_LED_ALARM, pulso ? HIGH : LOW);
@@ -144,73 +200,138 @@ void loop() {
     noTone(PIN_BUZZER);
   }
 
-  // 5. SINCRONIZAÇÃO COM O SERVIDOR NODE.JS A CADA 2 SEGUNDOS
+  // Log de alteração do modo armado
+  if (modoArmado != modoArmadoAnterior) {
+    modoArmadoAnterior = modoArmado;
+    Serial.println(String("[COMPONENTE] Modo Sistema: ") + (modoArmado ? "ARMADO" : "DESARMADO"));
+  }
+
+  // 5. SINCRONIZAÇÃO COM O SERVIDOR A CADA 2 SEGUNDOS
   if (agora - ultimoEnvioTelemetria >= 2000) {
     ultimoEnvioTelemetria = agora;
-    sincronizarComServidor();
+    enviarTelemetria("MONITORAMENTO_ROTINA");
   }
 }
 
-void registrarLogNodeJS(String tipo, String descricao) {
-  if (WiFi.status() != WL_CONNECTED) return;
+void enviarTelemetria(String eventoLog) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
 
+  float tempLida = dht.readTemperature();
+  float umidLida = dht.readHumidity();
+  if (!isnan(tempLida) && !isnan(umidLida)) {
+    if (fabs(tempLida - ultimaTempLog) >= 0.5 || fabs(umidLida - ultimaUmidLog) >= 2.0) {
+      ultimaTempLog = tempLida;
+      ultimaUmidLog = umidLida;
+      Serial.printf("[COMPONENTE] DHT22: %.1f C | %.1f %%\n", tempLida, umidLida);
+    }
+  }
+  float temp = isnan(tempLida) ? 24.5 : tempLida;
+  float umid = isnan(umidLida) ? 55.0 : umidLida;
+
+  String semaforo = "NORMAL";
+  int codigoEstado = 0; // 0 = Trancada | 1 = Aberta/Destravada | 2 = Alarme/Violacao
+  if (alarmeAtivo) {
+    semaforo = "CRITICO";
+    codigoEstado = 2;
+  } else if (fechaduraDestravada || portaAberta) {
+    semaforo = "ATENCAO";
+    codigoEstado = 1;
+  } else if (temp > 28.0) {
+    semaforo = "ATENCAO";
+  }
+
+  WiFiClient client;
   HTTPClient http;
-  http.begin(String(SERVER_URL) + "/api/logs");
+  http.setTimeout(2000);
+  if (!http.begin(client, SERVER_URL)) {
+    if (estadoServidorAnterior != 0) {
+      estadoServidorAnterior = 0;
+      Serial.println("[SERVIDOR] URL invalida.");
+    }
+    return;
+  }
   http.addHeader("Content-Type", "application/json");
 
   JsonDocument doc;
-  doc["tipo"] = tipo;
-  doc["descricao"] = descricao;
+  String ipLocal = WiFi.localIP().toString();
+  String macAddr = WiFi.macAddress();
 
-  String payload;
-  serializeJson(doc, payload);
-  http.POST(payload);
-  http.end();
-}
-
-void sincronizarComServidor() {
-  if (WiFi.status() != WL_CONNECTED) return;
-
-  float temp = dht.readTemperature();
-  float umid = dht.readHumidity();
-  if (isnan(temp)) temp = 0.0;
-  if (isnan(umid)) umid = 0.0;
-
-  HTTPClient http;
-  http.begin(String(SERVER_URL) + "/api/status");
-  http.addHeader("Content-Type", "application/json");
-
-  JsonDocument doc;
+  doc["grupo_id"] = "grupo_03";
+  doc["nome_subsistema"] = "Controle_Acesso_Porta";
+  doc["ip"] = ipLocal;
+  doc["ip_local"] = ipLocal;
+  doc["mac"] = macAddr;
+  doc["mac_address"] = macAddr;
+  doc["firmware_versao"] = "v1.0-LAN";
   doc["temperatura"] = temp;
+  doc["umidade"] = umid;
   doc["humidade"] = umid;
-  doc["portaAberta"] = portaAberta;
+  doc["variavel_principal_nome"] = "Estado_Porta_Codigo";
+  doc["variavel_principal_valor"] = codigoEstado;
+  doc["rele_ativo"] = fechaduraDestravada;
   doc["fechaduraDestravada"] = fechaduraDestravada;
+  doc["status_alerta"] = semaforo;
+  doc["alerta_critico"] = alarmeAtivo;
+  doc["evento_auditoria"] = eventoLog;
+  doc["portaAberta"] = portaAberta;
   doc["alarmeAtivo"] = alarmeAtivo;
   doc["motivoAlarme"] = motivoAlarme;
   doc["modoArmado"] = modoArmado;
+  doc["modo_armado"] = modoArmado;
 
   String payload;
   serializeJson(doc, payload);
   int httpCode = http.POST(payload);
 
-  if (httpCode == 200) {
+  if (httpCode == 200 || httpCode == 201) {
+    if (estadoServidorAnterior != 1) {
+      estadoServidorAnterior = 1;
+      Serial.printf("[SERVIDOR] Conectado em %s (HTTP %d)\n", SERVER_URL, httpCode);
+    }
+
     String resposta = http.getString();
     JsonDocument resDoc;
     DeserializationError err = deserializeJson(resDoc, resposta);
     if (!err) {
-      bool cmdLiberar = resDoc["comandoLiberar"] | false;
-      bool novoModoArmado = resDoc["modoArmado"] | true;
-      bool cmdSilenciar = resDoc["comandoSilenciar"] | false;
-
-      modoArmado = novoModoArmado;
-
-      if (cmdLiberar && !fechaduraDestravada) {
-        acionarFechadura("Dashboard Local (Remoto)");
-      }
-      if (cmdSilenciar) {
+      String cmd = resDoc["comando"] | "";
+      if (cmd == "LIGAR") {
+        if (!fechaduraDestravada) acionarFechadura("Dashboard Web");
+      } else if (cmd == "PARAR") {
+        trancarEArmar("Comando Remoto / G7");
+      } else if (cmd == "ARMAR") {
+        modoArmado = true;
+      } else if (cmd == "DESARMAR") {
+        modoArmado = false;
         alarmeAtivo = false;
         motivoAlarme = "Nenhum";
-        Serial.println("[ALARME] Alarme silenciado pelo operador.");
+      } else if (cmd == "SILENCIAR") {
+        alarmeAtivo = false;
+        motivoAlarme = "Nenhum";
+      }
+
+      if (!resDoc["modo_armado"].isNull()) {
+        modoArmado = resDoc["modo_armado"].as<bool>();
+      } else if (!resDoc["modoArmado"].isNull()) {
+        modoArmado = resDoc["modoArmado"].as<bool>();
+      }
+      if ((resDoc["comandoLiberar"] | false) && !fechaduraDestravada) {
+        acionarFechadura("Dashboard Remoto");
+      }
+      if (resDoc["comandoSilenciar"] | false) {
+        alarmeAtivo = false;
+        motivoAlarme = "Nenhum";
+      }
+    }
+  } else {
+    if (estadoServidorAnterior != 0) {
+      estadoServidorAnterior = 0;
+      if (httpCode <= 0) {
+        Serial.printf("[SERVIDOR] Falha na conexao com %s: %s (%d)\n",
+                      SERVER_URL, http.errorToString(httpCode).c_str(), httpCode);
+      } else {
+        Serial.printf("[SERVIDOR] Erro HTTP em %s: %d\n", SERVER_URL, httpCode);
       }
     }
   }

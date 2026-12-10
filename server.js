@@ -303,6 +303,6 @@ app.get('/', (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(\`Servidor Lab Access rodando em http://localhost:\${PORT}\`);
-  console.log(\`Arquivo de log: \${LOG_FILE}\`);
+  console.log(`Servidor Lab Access rodando em http://localhost:${PORT}`);
+  console.log(`Arquivo de log: ${LOG_FILE}`);
 });
